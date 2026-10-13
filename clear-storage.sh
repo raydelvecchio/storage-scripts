@@ -227,15 +227,16 @@ clear_stale_deps() {
   now=$(date +%s); cutoff=$(( now - STALE_DAYS * 86400 ))
   for root in "${REPO_ROOTS[@]}"; do
     [ -d "$root" ] || continue
-    while IFS= read -r dep; do
-      case "$here/" in "$(dirname "$dep")/"*) continue ;; esac
-      # the project is the nearest ancestor below the root (a worktree, a repo, or a plain folder)
-      project="$dep"
-      while [ "$(dirname "$project")" != "$root" ]; do project="$(dirname "$project")"; done
-      last=$(project_last_touch "$project" "$dep") || continue
-      [ -n "$last" ] && [ "$last" -lt "$cutoff" ] || continue
-      rm_path "$dep" "${dep#$HOME/}"
-    done < <(find "$root" -mindepth 2 -maxdepth 4 \( -name node_modules -o -name .venv -o -name venv -o -name .next -o -name dist -o -name .turbo \) -prune -print 2>/dev/null)
+    # only visible project folders: dot-directories (editor extensions, tool state, global package stores) are never projects
+    for project in "$root"/*/; do
+      project="${project%/}"
+      case "$here/" in "$project/"*) continue ;; esac
+      while IFS= read -r dep; do
+        last=$(project_last_touch "$project" "$dep") || continue
+        [ -n "$last" ] && [ "$last" -lt "$cutoff" ] || continue
+        rm_path "$dep" "${dep#$HOME/}"
+      done < <(find "$project" -mindepth 1 -maxdepth 3 -name '.*' ! -name .venv ! -name .next ! -name .turbo -prune -o \( -name node_modules -o -name .venv -o -name venv -o -name .next -o -name dist -o -name .turbo \) -prune -print 2>/dev/null)
+    done
   done
 }
 
