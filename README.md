@@ -16,8 +16,12 @@ has a re-fetch cost.
 ./clear-storage.sh                 # safe dev caches only (npm, bun, yarn, pnpm, pip, uv, ...)
 ./clear-storage.sh --apps          # + GUI app caches (Spotify, JetBrains, browsers, Telegram, ...)
 ./clear-storage.sh --hf            # + Hugging Face model cache (~/.cache/huggingface)
-./clear-storage.sh --docker        # + docker system prune -a (unused images; volumes kept)
+./clear-storage.sh --docker        # + docker system prune -a (unused images; named volumes kept)
+./clear-storage.sh --docker-volumes # + docker volume prune (anonymous volumes only, e.g. testcontainers leftovers)
+./clear-storage.sh --worktrees     # + git worktrees merged into origin/main and clean, plus merged local branches
+./clear-storage.sh --stale-deps    # + node_modules/.venv/.next/dist in repos with no commit for 45 days
 ./clear-storage.sh --all           # everything above
+STALE_DAYS=90 ./clear-storage.sh --stale-deps   # change the idle threshold
 ./clear-storage.sh --dry-run --all # preview sizes, delete nothing
 ./clear-storage.sh --help
 ```
@@ -27,14 +31,24 @@ has a re-fetch cost.
 | Flag | Clears | Re-fetch cost |
 |------|--------|---------------|
 | (default) | npm, bun install cache, yarn, pnpm store, pip, uv, standalone bun cache, Playwright browsers, ts/node-gyp caches | redownloaded on next install/build |
-| `--apps` | Spotify, JetBrains, Telegram, Chrome/Firefox/Mozilla, Electron app + updater caches | apps re-cache; JetBrains re-indexes (slower first open) |
+| `--apps` | Spotify, JetBrains, Telegram, Chrome/Firefox/Mozilla, Electron app + updater caches, and the `Cache` / `Code Cache` / `CachedData` / GPU cache folders of Claude, Cursor, VS Code, Discord, Signal, Granola, Cap, Wispr Flow and Zoom under `~/Library/Application Support` | apps re-cache; JetBrains re-indexes (slower first open) |
 | `--hf` | `~/.cache/huggingface` model blobs | models re-download on next use (can be large/slow) |
 | `--docker` | `docker system prune -a` (all unused images) | images re-pulled/rebuilt on next use |
+| `--docker-volumes` | `docker volume prune` (anonymous, dangling volumes only; named project volumes such as `*_postgres_data` are never touched) | nothing: these are leftovers from test containers |
+| `--worktrees` | every git worktree one level below `~`, `~/Documents/Cerebral_Valley/Software` and `~/Documents/Code` whose checkout is already contained in `origin/main` and has no local changes (not even untracked files), plus the main checkout's local branches that `origin/main` already contains; never the worktree you run it from | none: the work is on `origin/main`; recreate a worktree with `git worktree add` |
+| `--stale-deps` | `node_modules`, `.venv`, `venv`, `.next`, `dist`, `.turbo` (up to three levels deep) inside clean checkouts whose last commit is older than `STALE_DAYS` (default 45) | `bun install` / `pip install` / rebuild when you come back to the project |
 
 ### Notes
 
 - Run `--dry-run` first if you want to see sizes before deleting.
 - `--docker` requires Docker Desktop to be running.
-- This intentionally does **not** clear Docker volumes or delete large data files
-  (e.g. dataset `.jsonl` files) — those are real data, not cache.
+- This intentionally does **not** clear named Docker volumes or delete large data files
+  (e.g. dataset `.jsonl` files) — those are real data, not cache. `--docker-volumes` only prunes
+  anonymous volumes, the kind test containers leave behind.
+- `--worktrees` keeps anything unmerged or dirty and prints it as `keep`, so the dry run doubles as a
+  list of worktrees that still hold work.
+- Big things it deliberately leaves alone, because they are data or app-managed: `~/Library/Messages`
+  (iMessage attachments; trim from Messages settings), Chrome's on-device model
+  (`Application Support/Google/Chrome/OptGuideOnDeviceModel`, disable in `chrome://flags`), the Claude
+  desktop app's `vm_bundles`, `~/.ollama` models, Music and Pictures.
 - Tip: after `--apps`, restart the affected apps so they rebuild cleanly.
