@@ -16,6 +16,9 @@
 #   ./clear-storage.sh --docker-volumes # + docker volume prune (ANONYMOUS volumes only, e.g. testcontainers leftovers)
 #   ./clear-storage.sh --worktrees     # + git worktrees whose branch is merged into origin/main and clean, plus merged local branches
 #   ./clear-storage.sh --stale-deps    # + node_modules/.venv/.next/dist in repos with no commit for STALE_DAYS (default 45) days
+#   ./clear-storage.sh --build-artifacts # + Rust target/, .next, .turbo in every checkout and worktree (rebuilt by the next build)
+#   ./clear-storage.sh --toolchains    # + old nvm Node versions without global packages, cargo and rustup download caches
+#   ./clear-storage.sh --trash         # + empty the Trash
 #   ./clear-storage.sh --all           # everything above
 #   ./clear-storage.sh --dry-run --all # show what WOULD be freed, delete nothing
 #   ./clear-storage.sh --help
@@ -29,6 +32,9 @@ DO_DOCKER=0
 DO_DOCKER_VOLUMES=0
 DO_WORKTREES=0
 DO_STALE_DEPS=0
+DO_BUILD=0
+DO_TOOLCHAINS=0
+DO_TRASH=0
 STALE_DAYS="${STALE_DAYS:-45}"
 # where repositories live: main checkouts and their worktrees are discovered one level below each root
 REPO_ROOTS=("$HOME" "$HOME/Documents/Cerebral_Valley/Software" "$HOME/Documents/Code")
@@ -48,6 +54,9 @@ Usage:
   ./clear-storage.sh --docker-volumes # + docker volume prune (anonymous volumes only; named ones kept)
   ./clear-storage.sh --worktrees     # + git worktrees merged into origin/main and clean, plus merged local branches
   ./clear-storage.sh --stale-deps    # + node_modules/.venv/.next/dist in repos idle for STALE_DAYS days (default 45)
+  ./clear-storage.sh --build-artifacts # + Rust target/, .next, .turbo in every checkout and worktree
+  ./clear-storage.sh --toolchains    # + old nvm Node versions without global packages, cargo and rustup download caches
+  ./clear-storage.sh --trash         # + empty the Trash
   ./clear-storage.sh --all           # everything above
   ./clear-storage.sh --dry-run --all # show what WOULD be freed, delete nothing
   ./clear-storage.sh --help
@@ -64,7 +73,10 @@ for arg in "$@"; do
     --docker-volumes) DO_DOCKER_VOLUMES=1 ;;
     --worktrees) DO_WORKTREES=1 ;;
     --stale-deps) DO_STALE_DEPS=1 ;;
-    --all)     DO_APPS=1; DO_HF=1; DO_DOCKER=1; DO_DOCKER_VOLUMES=1; DO_WORKTREES=1; DO_STALE_DEPS=1 ;;
+    --build-artifacts) DO_BUILD=1 ;;
+    --toolchains) DO_TOOLCHAINS=1 ;;
+    --trash)   DO_TRASH=1 ;;
+    --all)     DO_APPS=1; DO_HF=1; DO_DOCKER=1; DO_DOCKER_VOLUMES=1; DO_WORKTREES=1; DO_STALE_DEPS=1; DO_BUILD=1; DO_TOOLCHAINS=1; DO_TRASH=1 ;;
     -h|--help) usage ;;
     *) echo "Unknown option: $arg (try --help)"; exit 1 ;;
   esac
@@ -122,7 +134,8 @@ clear_app_caches() {
   local apps=(
     com.spotify.client JetBrains ru.keepcoder.Telegram Google Firefox Mozilla
     com.apple.python electron com.todesktop.230313mzl4w4u92.ShipIt
-    @granolaelectron-updater loom-updater GeoServices
+    @granolaelectron-updater @granoladesktop-updater loom-updater GeoServices
+    com.anthropic.claudefordesktop.ShipIt com.electron.wispr-flow.ShipIt
   )
   local a
   for a in "${apps[@]}"; do rm_path "$HOME/Library/Caches/$a" "$a"; done
@@ -133,6 +146,22 @@ clear_app_caches() {
     for sub in Cache "Code Cache" CachedData CachedExtensionVSIXs GPUCache DawnCache DawnGraphiteCache DawnWebGPUCache; do
       rm_path "$HOME/Library/Application Support/$a/$sub" "$a/$sub"
     done
+  done
+  clear_code_sign_clones
+}
+
+# Chrome and Zoom leave a full signed copy of the app behind on every launch; all but the newest per app go
+clear_code_sign_clones() {
+  local base app copy first
+  base="$(dirname "$(getconf DARWIN_USER_TEMP_DIR)")/X"
+  [ -d "$base" ] || return 0
+  for app in "$base"/*.code_sign_clone; do
+    [ -d "$app" ] || continue
+    first=1
+    while IFS= read -r copy; do
+      [ "$first" -eq 1 ] && { first=0; continue; }
+      rm_path "$app/$copy" "${app##*/}/$copy"
+    done < <(ls -t "$app")
   done
 }
 
@@ -206,7 +235,7 @@ clear_worktrees() {
       fi
     done
     # local branches that origin/main already contains (never main itself or the checked-out branch)
-    git -C "$main" branch --merged origin/main --format='%(refname:short)' | grep -vE '^(main|master)$' | grep -v "^$(git -C "$main" rev-parse --abbrev-ref HEAD)$" | while read -r br; do
+    git -C "$main" branch --merged origin/main --format='%(refname:short)' 2>/dev/null | grep -vE '^(main|master)$' | grep -v "^$(git -C "$main" rev-parse --abbrev-ref HEAD)$" | while read -r br; do
       if [ "$DRY_RUN" -eq 1 ]; then echo "  would delete branch $br in $main"; else git -C "$main" branch -D "$br" >/dev/null 2>&1 && echo "  deleted branch $br in $main"; fi
     done
   done < <(main_checkouts)
@@ -230,6 +259,8 @@ clear_stale_deps() {
     # only visible project folders: dot-directories (editor extensions, tool state, global package stores) are never projects
     for project in "$root"/*/; do
       project="${project%/}"
+      # a dependency folder sitting directly in a root is a real install, not a project
+      case "${project##*/}" in node_modules|venv|dist) continue ;; esac
       case "$here/" in "$project/"*) continue ;; esac
       while IFS= read -r dep; do
         last=$(project_last_touch "$project" "$dep") || continue
@@ -238,6 +269,60 @@ clear_stale_deps() {
       done < <(find "$project" -mindepth 1 -maxdepth 3 -name '.*' ! -name .venv ! -name .next ! -name .turbo -prune -o \( -name node_modules -o -name .venv -o -name venv -o -name .next -o -name dist -o -name .turbo \) -prune -print 2>/dev/null)
     done
   done
+}
+
+# every checkout and worktree: visible folders below each repo root plus worktrees kept inside a repo's .worktrees folder
+all_checkouts() {
+  local root d w
+  for root in "${REPO_ROOTS[@]}"; do
+    [ -d "$root" ] || continue
+    for d in "$root"/*/; do
+      d="${d%/}"
+      [ -e "$d/.git" ] || continue
+      echo "$d"
+      for w in "$d"/.worktrees/*/; do [ -e "${w%/}/.git" ] && echo "${w%/}"; done
+    done
+  done
+}
+
+clear_build_artifacts() {
+  echo "Build output in every checkout and worktree (the next build recreates it):"
+  local project dir here
+  here="$(pwd -P)"
+  while read -r project; do
+    case "$here/" in "$project/"*) continue ;; esac
+    while IFS= read -r dir; do
+      case "${dir##*/}" in
+        target) [ -f "$dir/CACHEDIR.TAG" ] || [ -f "${dir%/*}/Cargo.toml" ] || continue ;;
+      esac
+      rm_path "$dir" "${dir#$HOME/}"
+    done < <(find "$project" -mindepth 1 -maxdepth 4 \( -name node_modules -o -name .git -o -name .worktrees \) -prune -o -type d \( -name target -o -name .next -o -name .turbo \) -prune -print 2>/dev/null)
+  done < <(all_checkouts)
+}
+
+clear_toolchains() {
+  echo "Spare Node versions and toolchain download caches:"
+  local v current
+  if [ -d "$HOME/.nvm/versions/node" ]; then
+    current="$(node -v 2>/dev/null)"
+    for v in "$HOME/.nvm/versions/node"/*/; do
+      v="${v%/}"
+      [ "${v##*/}" = "$current" ] && continue
+      [ -n "$(ls "$v/lib/node_modules" 2>/dev/null | grep -v -e '^npm$' -e '^corepack$')" ] && { echo "  keep node ${v##*/} (has global packages)"; continue; }
+      rm_path "$v" "node ${v##*/}"
+    done
+    rm_path "$HOME/.nvm/.cache" "nvm download cache"
+  fi
+  rm_path "$HOME/.rustup/downloads" "rustup downloads"
+  rm_path "$HOME/.rustup/tmp" "rustup tmp"
+  rm_path "$HOME/.cargo/registry/cache" "cargo crate archives"
+  rm_path "$HOME/.cargo/registry/src" "cargo crate sources"
+}
+
+clear_trash() {
+  echo "Trash:"
+  local item
+  for item in "$HOME/.Trash"/* "$HOME/.Trash"/.[!.]*; do rm_path "$item" "Trash/${item##*/}"; done
 }
 
 # --- main ------------------------------------------------------------------
@@ -253,6 +338,9 @@ clear_dev_caches
 [ "$DO_DOCKER_VOLUMES" -eq 1 ] && { echo; clear_docker_volumes; }
 [ "$DO_WORKTREES" -eq 1 ] && { echo; clear_worktrees; }
 [ "$DO_STALE_DEPS" -eq 1 ] && { echo; clear_stale_deps; }
+[ "$DO_BUILD" -eq 1 ] && { echo; clear_build_artifacts; }
+[ "$DO_TOOLCHAINS" -eq 1 ] && { echo; clear_toolchains; }
+[ "$DO_TRASH" -eq 1 ] && { echo; clear_trash; }
 
 echo
 echo "==> Disk after:  $(free_space)"

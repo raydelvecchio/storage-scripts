@@ -20,6 +20,9 @@ has a re-fetch cost.
 ./clear-storage.sh --docker-volumes # + docker volume prune (anonymous volumes only, e.g. testcontainers leftovers)
 ./clear-storage.sh --worktrees     # + git worktrees merged into origin/main and clean, plus merged local branches
 ./clear-storage.sh --stale-deps    # + node_modules/.venv/.next/dist in repos with no commit for 45 days
+./clear-storage.sh --build-artifacts # + Rust target/, .next, .turbo in every checkout and worktree
+./clear-storage.sh --toolchains    # + old nvm Node versions without global packages, cargo and rustup download caches
+./clear-storage.sh --trash         # + empty the Trash
 ./clear-storage.sh --all           # everything above
 STALE_DAYS=90 ./clear-storage.sh --stale-deps   # change the idle threshold
 ./clear-storage.sh --dry-run --all # preview sizes, delete nothing
@@ -31,12 +34,15 @@ STALE_DAYS=90 ./clear-storage.sh --stale-deps   # change the idle threshold
 | Flag | Clears | Re-fetch cost |
 |------|--------|---------------|
 | (default) | npm, bun install cache, yarn, pnpm store, pip, uv, standalone bun cache, Playwright browsers, ts/node-gyp caches | redownloaded on next install/build |
-| `--apps` | Spotify, JetBrains, Telegram, Chrome/Firefox/Mozilla, Electron app + updater caches, and the `Cache` / `Code Cache` / `CachedData` / GPU cache folders of Claude, Cursor, VS Code, Discord, Signal, Granola, Cap, Wispr Flow and Zoom under `~/Library/Application Support` | apps re-cache; JetBrains re-indexes (slower first open) |
+| `--apps` | Spotify, JetBrains, Telegram, Chrome/Firefox/Mozilla, Electron app + updater caches (Claude, Wispr Flow, Granola), stale signed app copies Chrome and Zoom leave in the per-user temp folder (the newest is kept), and the `Cache` / `Code Cache` / `CachedData` / GPU cache folders of Claude, Cursor, VS Code, Discord, Signal, Granola, Cap, Wispr Flow and Zoom under `~/Library/Application Support` | apps re-cache; JetBrains re-indexes (slower first open) |
 | `--hf` | `~/.cache/huggingface` model blobs | models re-download on next use (can be large/slow) |
 | `--docker` | `docker system prune -a` (all unused images) | images re-pulled/rebuilt on next use |
 | `--docker-volumes` | `docker volume prune` (anonymous, dangling volumes only; named project volumes such as `*_postgres_data` are never touched) | nothing: these are leftovers from test containers |
 | `--worktrees` | every git worktree one level below `~`, `~/Documents/Cerebral_Valley/Software` and `~/Documents/Code` whose checkout is already contained in `origin/main` and has no local changes (not even untracked files), plus the main checkout's local branches that `origin/main` already contains; never the worktree you run it from | none: the work is on `origin/main`; recreate a worktree with `git worktree add` |
 | `--stale-deps` | `node_modules`, `.venv`, `venv`, `.next`, `dist`, `.turbo` (up to three levels deep) inside clean checkouts whose last commit is older than `STALE_DAYS` (default 45) | `bun install` / `pip install` / rebuild when you come back to the project |
+| `--build-artifacts` | Rust `target/` (next to a `Cargo.toml`), `.next` and `.turbo` in every checkout and worktree, merged or not, including worktrees under a repo's `.worktrees/` folder | The next build or dev server start |
+| `--toolchains` | nvm Node versions other than the active one that hold no global packages, the cargo registry cache and sources, rustup and nvm download caches | Crates re-download on the next build |
+| `--trash` | Everything in `~/.Trash` | Nothing, it is gone |
 
 ### Notes
 
