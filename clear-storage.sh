@@ -22,6 +22,7 @@
 #   ./clear-storage.sh --all           # everything above
 #   ./clear-storage.sh --dry-run --all # show what WOULD be freed, delete nothing
 #   ./clear-storage.sh --help
+#   REPO_ROOTS="$HOME/code:$HOME/lab" ./clear-storage.sh --worktrees   # search other repo folders
 #
 set -uo pipefail
 
@@ -36,8 +37,15 @@ DO_BUILD=0
 DO_TOOLCHAINS=0
 DO_TRASH=0
 STALE_DAYS="${STALE_DAYS:-45}"
-# where repositories live: main checkouts and their worktrees are discovered one level below each root
-REPO_ROOTS=("$HOME" "$HOME/Documents/Cerebral_Valley/Software" "$HOME/Documents/Code")
+# worktrees used more recently than this are kept even when merged: a fresh or just-merged one may be in use
+WORKTREE_IDLE_DAYS="${WORKTREE_IDLE_DAYS:-7}"
+# where repositories live: main checkouts and their worktrees are discovered one level below each root.
+# Override with REPO_ROOTS, colon-separated like PATH.
+if [ -n "${REPO_ROOTS:-}" ]; then
+  IFS=: read -r -a REPO_ROOTS <<< "$REPO_ROOTS"
+else
+  REPO_ROOTS=("$HOME" "$HOME/Documents/Cerebral_Valley/Software" "$HOME/Documents/Code")
+fi
 
 usage() {
   cat <<'EOF'
@@ -60,6 +68,11 @@ Usage:
   ./clear-storage.sh --all           # everything above
   ./clear-storage.sh --dry-run --all # show what WOULD be freed, delete nothing
   ./clear-storage.sh --help
+
+Environment:
+  REPO_ROOTS=dir1:dir2   folders whose children are repos (default: ~, ~/Documents/Cerebral_Valley/Software, ~/Documents/Code)
+  STALE_DAYS=45          idle threshold for --stale-deps
+  WORKTREE_IDLE_DAYS=7   --worktrees keeps worktrees used more recently than this
 EOF
   exit 0
 }
@@ -120,7 +133,8 @@ clear_dev_caches() {
   run_tool bun  "bun install cache" bun pm cache rm
   run_tool yarn "yarn cache"  yarn cache clean
   run_tool pnpm "pnpm store"  pnpm store prune
-  run_tool uv   "uv cache"    uv cache clean
+  # uv waits up to 5 minutes for its cache lock, and long-lived uvx servers hold it; fail fast instead
+  run_tool uv   "uv cache"    env UV_LOCK_TIMEOUT="${UV_LOCK_TIMEOUT:-10}" uv cache clean
   if command -v pip3 >/dev/null 2>&1; then run_tool pip3 "pip cache" pip3 cache purge
   else run_tool pip "pip cache" pip cache purge; fi
   rm_path "$HOME/Library/Caches/bun"           "bun runtime cache"
@@ -210,10 +224,19 @@ merged_and_clean() {
   git -C "$main" merge-base --is-ancestor "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" origin/main 2>/dev/null
 }
 
+# last_used <worktree> — newest of the folder's change time and the last checkout or commit made in it
+last_used() {
+  local wt="$1" m r
+  m=$(stat -f %m "$wt" 2>/dev/null); r=$(git -C "$wt" log -g -1 --format=%ct HEAD 2>/dev/null)
+  m=${m:-0}; r=${r:-0}
+  echo $(( m > r ? m : r ))
+}
+
 clear_worktrees() {
-  echo "Git worktrees merged into origin/main with no local changes (and merged local branches):"
-  local main wt br here
+  echo "Git worktrees merged into origin/main with no local changes, unused for $WORKTREE_IDLE_DAYS days (and merged local branches):"
+  local main wt br here idle_cutoff
   here="$(pwd -P)"
+  idle_cutoff=$(( $(date +%s) - WORKTREE_IDLE_DAYS * 86400 ))
   while read -r main; do
     git -C "$main" fetch -q origin 2>/dev/null || { echo "  skip $main (no origin)"; continue; }
     git -C "$main" worktree prune 2>/dev/null
@@ -222,6 +245,8 @@ clear_worktrees() {
       [ -d "$wt" ] || continue
       case "$here/" in "$wt/"*) echo "  keep $wt (you are in it)"; continue ;; esac
       br=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
+      # a worktree made from main a minute ago is clean and "merged" too
+      if [ "$(last_used "$wt")" -gt "$idle_cutoff" ]; then echo "  keep $wt [$br] (used in the last $WORKTREE_IDLE_DAYS days)"; continue; fi
       if merged_and_clean "$wt" "$main"; then
         local sz; sz="$(human "$wt")"
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -241,11 +266,12 @@ clear_worktrees() {
   done < <(main_checkouts)
 }
 
-# project_last_touch <dir> — when a project was last worked on: its last commit for a git checkout, otherwise the
-# modification time of the dependency folder itself (how long since anything installed into it)
-project_last_touch() {
-  local project="$1" dep="$2"
-  if [ -e "$project/.git" ]; then git -C "$project" log -1 --format=%ct 2>/dev/null && return 0; fi
+# dep_last_touch <dep> — when the code next to a dependency folder was last worked on: the last commit of the
+# nearest repo holding it, otherwise the folder's own modification time (how long since anything installed into it).
+# The nearest repo, not the top-level folder: a folder of repos can be a repo itself, with its own old history.
+dep_last_touch() {
+  local dep="$1" top
+  if top=$(git -C "${dep%/*}" rev-parse --show-toplevel 2>/dev/null); then git -C "$top" log -1 --format=%ct 2>/dev/null; return; fi
   stat -f %m "$dep" 2>/dev/null
 }
 
@@ -263,7 +289,7 @@ clear_stale_deps() {
       case "${project##*/}" in node_modules|venv|dist) continue ;; esac
       case "$here/" in "$project/"*) continue ;; esac
       while IFS= read -r dep; do
-        last=$(project_last_touch "$project" "$dep") || continue
+        last=$(dep_last_touch "$dep") || continue
         [ -n "$last" ] && [ "$last" -lt "$cutoff" ] || continue
         rm_path "$dep" "${dep#$HOME/}"
       done < <(find "$project" -mindepth 1 -maxdepth 3 -name '.*' ! -name .venv ! -name .next ! -name .turbo -prune -o \( -name node_modules -o -name .venv -o -name venv -o -name .next -o -name dist -o -name .turbo \) -prune -print 2>/dev/null)
